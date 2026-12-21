@@ -1,0 +1,13 @@
+# Written by deploy.sh: contains your API URL and API key
+.env
+packaged.yaml
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
