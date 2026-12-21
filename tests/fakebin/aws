@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Stand-in for the AWS CLI calls demo.sh makes, so the demo can run against tests/local_stack.py.
+case "$1 $2" in
+  "scheduler get-schedule")
+    printf '%s\n' "-----------------------------------------------" \
+      "|                 GetSchedule                 |" \
+      "| Name     | MonthlyExportSchedule            |" \
+      "| Schedule | cron(0 6 1 * ? *)                |" \
+      "| State    | ENABLED  (local stand-in)        |";;
+  "lambda invoke")
+    payload=""; out="${@: -1}"
+    while [[ $# -gt 0 ]]; do [[ "$1" == "--payload" ]] && payload="$2"; shift; done
+    curl -s -X POST -H 'Content-Type: application/json' -d "$payload" http://127.0.0.1:5056/__invoke/MonthlyExport > "$out"
+    echo '{"StatusCode": 200}';;
+  "logs tail") echo "(local run: Lambda logs are printed by tests/local_stack.py)";;
+  "logs describe-log-groups") echo "None";;
+  *) echo "fake aws: unsupported $*" >&2; exit 1;;
+esac

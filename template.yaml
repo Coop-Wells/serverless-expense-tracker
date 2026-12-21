@@ -1,0 +1,460 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  IT 461 Final Project - Serverless Expense Tracking Backend.
+  API Gateway (REST, API key + usage plan) -> 5 Python 3.12 Lambda functions ->
+  DynamoDB Expenses table and S3 receipts/exports bucket. EventBridge Scheduler runs
+  the month-end CSV export. Every function runs under the Learner Lab LabRole and
+  logs to CloudWatch.
+
+Parameters:
+  LabRoleName:
+    Type: String
+    Default: LabRole
+    Description: Existing Learner Lab execution role used by every Lambda (Learner Lab cannot create IAM roles).
+  StageName:
+    Type: String
+    Default: prod
+  UseEventBridgeScheduler:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "true"
+    Description: true = EventBridge Scheduler (needs LabRole to trust scheduler.amazonaws.com); false = EventBridge cron rule.
+  EnableApiAccessLogs:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "true"
+    Description: API Gateway access + execution logs (needs the account-level API Gateway CloudWatch role, set by deploy.sh).
+
+Conditions:
+  UseScheduler: !Equals [!Ref UseEventBridgeScheduler, "true"]
+  UseCronRule: !Equals [!Ref UseEventBridgeScheduler, "false"]
+  AccessLogs: !Equals [!Ref EnableApiAccessLogs, "true"]
+
+Resources:
+  # ---------------- DynamoDB ----------------
+  ExpensesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: Expenses
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: userId, AttributeType: S }
+        - { AttributeName: expenseId, AttributeType: S }
+      KeySchema:
+        - { AttributeName: userId, KeyType: HASH }
+        - { AttributeName: expenseId, KeyType: RANGE }
+
+  # ---------------- S3 ----------------
+  ReceiptsBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: ReceiptProcessorS3Permission
+    Properties:
+      BucketName: !Sub expense-receipts-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt ReceiptProcessorFunction.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - { Name: prefix, Value: receipts/ }
+
+  ReceiptProcessorS3Permission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ReceiptProcessorFunction
+      Principal: s3.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub arn:aws:s3:::expense-receipts-${AWS::AccountId}
+
+  # ---------------- CloudWatch log groups ----------------
+  ExpenseHandlerLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: /aws/lambda/ExpenseHandler, RetentionInDays: 14 }
+  ReceiptUrlHandlerLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: /aws/lambda/ReceiptUrlHandler, RetentionInDays: 14 }
+  ReceiptProcessorLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: /aws/lambda/ReceiptProcessor, RetentionInDays: 14 }
+  SummaryHandlerLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: /aws/lambda/SummaryHandler, RetentionInDays: 14 }
+  MonthlyExportLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: /aws/lambda/MonthlyExport, RetentionInDays: 14 }
+  ApiAccessLogs:
+    Type: AWS::Logs::LogGroup
+    Condition: AccessLogs
+    Properties: { LogGroupName: /aws/apigateway/ExpenseTrackerApi-access, RetentionInDays: 14 }
+
+  # ---------------- Lambda functions ----------------
+  ExpenseHandlerFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: ExpenseHandlerLogs
+    Properties:
+      FunctionName: ExpenseHandler
+      Description: Create, read, update, delete and list expense records
+      Runtime: python3.12
+      Handler: expense_handler.handler
+      Code: ./src
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/${LabRoleName}
+      MemorySize: 256
+      Timeout: 10
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref ExpensesTable
+          BUCKET_NAME: !Sub expense-receipts-${AWS::AccountId}
+          URL_EXPIRY_SECONDS: "300"
+
+  ReceiptUrlHandlerFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: ReceiptUrlHandlerLogs
+    Properties:
+      FunctionName: ReceiptUrlHandler
+      Description: Generates 5-minute pre-signed S3 PUT/GET URLs for receipts and exports
+      Runtime: python3.12
+      Handler: receipt_url_handler.handler
+      Code: ./src
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/${LabRoleName}
+      MemorySize: 256
+      Timeout: 10
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref ExpensesTable
+          BUCKET_NAME: !Sub expense-receipts-${AWS::AccountId}
+          URL_EXPIRY_SECONDS: "300"
+
+  ReceiptProcessorFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: ReceiptProcessorLogs
+    Properties:
+      FunctionName: ReceiptProcessor
+      Description: S3-triggered; links an uploaded receipt to its expense record
+      Runtime: python3.12
+      Handler: receipt_processor.handler
+      Code: ./src
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/${LabRoleName}
+      MemorySize: 256
+      Timeout: 15
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref ExpensesTable
+          BUCKET_NAME: !Sub expense-receipts-${AWS::AccountId}
+
+  SummaryHandlerFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: SummaryHandlerLogs
+    Properties:
+      FunctionName: SummaryHandler
+      Description: Monthly total, per-category totals and transaction count
+      Runtime: python3.12
+      Handler: summary_handler.handler
+      Code: ./src
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/${LabRoleName}
+      MemorySize: 256
+      Timeout: 10
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref ExpensesTable
+          BUCKET_NAME: !Sub expense-receipts-${AWS::AccountId}
+
+  MonthlyExportFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: MonthlyExportLogs
+    Properties:
+      FunctionName: MonthlyExport
+      Description: Writes each user's prior-month CSV to exports/<userId>/<yyyy-mm>.csv
+      Runtime: python3.12
+      Handler: monthly_export.handler
+      Code: ./src
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/${LabRoleName}
+      MemorySize: 256
+      Timeout: 60
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref ExpensesTable
+          BUCKET_NAME: !Sub expense-receipts-${AWS::AccountId}
+
+  # ---------------- EventBridge (month-end export) ----------------
+  MonthlyExportSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: UseScheduler
+    Properties:
+      Name: MonthlyExportSchedule
+      Description: 06:00 Eastern on the 1st of every month -> MonthlyExport
+      ScheduleExpression: cron(0 6 1 * ? *)
+      ScheduleExpressionTimezone: America/New_York
+      FlexibleTimeWindow: { Mode: "OFF" }
+      State: ENABLED
+      Target:
+        Arn: !GetAtt MonthlyExportFunction.Arn
+        RoleArn: !Sub arn:aws:iam::${AWS::AccountId}:role/${LabRoleName}
+        Input: '{"source": "eventbridge-scheduler"}'
+        RetryPolicy: { MaximumRetryAttempts: 2 }
+
+  MonthlyExportRule:
+    Type: AWS::Events::Rule
+    Condition: UseCronRule
+    Properties:
+      Name: MonthlyExportRule
+      Description: 11:00 UTC on the 1st of every month -> MonthlyExport
+      ScheduleExpression: cron(0 11 1 * ? *)
+      State: ENABLED
+      Targets:
+        - Id: MonthlyExport
+          Arn: !GetAtt MonthlyExportFunction.Arn
+          Input: '{"source": "eventbridge-rule"}'
+
+  MonthlyExportRulePermission:
+    Type: AWS::Lambda::Permission
+    Condition: UseCronRule
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref MonthlyExportFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt MonthlyExportRule.Arn
+
+  # ---------------- API Gateway (REST API) ----------------
+  ExpenseApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: ExpenseTrackerApi
+      Description: Expense Tracking Backend - every method requires x-api-key
+      EndpointConfiguration: { Types: [REGIONAL] }
+
+  ExpensesResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: { RestApiId: !Ref ExpenseApi, ParentId: !GetAtt ExpenseApi.RootResourceId, PathPart: expenses }
+  ExpenseIdResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: { RestApiId: !Ref ExpenseApi, ParentId: !Ref ExpensesResource, PathPart: "{id}" }
+  ReceiptUrlResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: { RestApiId: !Ref ExpenseApi, ParentId: !Ref ExpenseIdResource, PathPart: receipt-url }
+  ReceiptResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: { RestApiId: !Ref ExpenseApi, ParentId: !Ref ExpenseIdResource, PathPart: receipt }
+  SummaryResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: { RestApiId: !Ref ExpenseApi, ParentId: !GetAtt ExpenseApi.RootResourceId, PathPart: summary }
+  ExportsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: { RestApiId: !Ref ExpenseApi, ParentId: !GetAtt ExpenseApi.RootResourceId, PathPart: exports }
+  ExportMonthResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: { RestApiId: !Ref ExpenseApi, ParentId: !Ref ExportsResource, PathPart: "{month}" }
+
+  PostExpensesMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ExpenseApi
+      ResourceId: !Ref ExpensesResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      ApiKeyRequired: true
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ExpenseHandlerFunction.Arn}/invocations
+  GetExpensesMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ExpenseApi
+      ResourceId: !Ref ExpensesResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      ApiKeyRequired: true
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ExpenseHandlerFunction.Arn}/invocations
+  GetExpenseMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ExpenseApi
+      ResourceId: !Ref ExpenseIdResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      ApiKeyRequired: true
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ExpenseHandlerFunction.Arn}/invocations
+  PutExpenseMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ExpenseApi
+      ResourceId: !Ref ExpenseIdResource
+      HttpMethod: PUT
+      AuthorizationType: NONE
+      ApiKeyRequired: true
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ExpenseHandlerFunction.Arn}/invocations
+  DeleteExpenseMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ExpenseApi
+      ResourceId: !Ref ExpenseIdResource
+      HttpMethod: DELETE
+      AuthorizationType: NONE
+      ApiKeyRequired: true
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ExpenseHandlerFunction.Arn}/invocations
+  PostReceiptUrlMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ExpenseApi
+      ResourceId: !Ref ReceiptUrlResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      ApiKeyRequired: true
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ReceiptUrlHandlerFunction.Arn}/invocations
+  GetReceiptMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ExpenseApi
+      ResourceId: !Ref ReceiptResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      ApiKeyRequired: true
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ReceiptUrlHandlerFunction.Arn}/invocations
+  GetSummaryMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ExpenseApi
+      ResourceId: !Ref SummaryResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      ApiKeyRequired: true
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${SummaryHandlerFunction.Arn}/invocations
+  GetExportMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ExpenseApi
+      ResourceId: !Ref ExportMonthResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      ApiKeyRequired: true
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ReceiptUrlHandlerFunction.Arn}/invocations
+
+  ExpenseHandlerApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ExpenseHandlerFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ExpenseApi}/*/*/*
+  ReceiptUrlHandlerApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ReceiptUrlHandlerFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ExpenseApi}/*/*/*
+  SummaryHandlerApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref SummaryHandlerFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ExpenseApi}/*/*/*
+
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - PostExpensesMethod
+      - GetExpensesMethod
+      - GetExpenseMethod
+      - PutExpenseMethod
+      - DeleteExpenseMethod
+      - PostReceiptUrlMethod
+      - GetReceiptMethod
+      - GetSummaryMethod
+      - GetExportMethod
+    Properties:
+      RestApiId: !Ref ExpenseApi
+      Description: Expense Tracking Backend deployment
+
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !Ref ExpenseApi
+      DeploymentId: !Ref ApiDeployment
+      StageName: !Ref StageName
+      AccessLogSetting: !If
+        - AccessLogs
+        - DestinationArn: !GetAtt ApiAccessLogs.Arn
+          Format: '{"requestId":"$context.requestId","ip":"$context.identity.sourceIp","apiKeyId":"$context.identity.apiKeyId","requestTime":"$context.requestTime","method":"$context.httpMethod","path":"$context.path","resourcePath":"$context.resourcePath","status":"$context.status","latencyMs":"$context.responseLatency","integrationStatus":"$context.integration.status","error":"$context.error.message"}'
+        - !Ref AWS::NoValue
+      MethodSettings:
+        - ResourcePath: "/*"
+          HttpMethod: "*"
+          MetricsEnabled: true
+          LoggingLevel: !If [AccessLogs, INFO, "OFF"]
+          ThrottlingRateLimit: 10
+          ThrottlingBurstLimit: 20
+
+  # ---------------- API key + usage plan ----------------
+  ExpenseApiKey:
+    Type: AWS::ApiGateway::ApiKey
+    Properties:
+      Name: ExpenseTrackerKey
+      Description: Demo client key for Postman / curl
+      Enabled: true
+
+  ExpenseUsagePlan:
+    Type: AWS::ApiGateway::UsagePlan
+    DependsOn: ApiStage
+    Properties:
+      UsagePlanName: ExpenseTrackerUsagePlan
+      Description: 10 req/s (burst 20), 5,000 requests per month
+      ApiStages:
+        - ApiId: !Ref ExpenseApi
+          Stage: !Ref StageName
+      Throttle: { RateLimit: 10, BurstLimit: 20 }
+      Quota: { Limit: 5000, Period: MONTH }
+
+  ExpenseUsagePlanKey:
+    Type: AWS::ApiGateway::UsagePlanKey
+    Properties:
+      KeyId: !Ref ExpenseApiKey
+      KeyType: API_KEY
+      UsagePlanId: !Ref ExpenseUsagePlan
+
+Outputs:
+  ApiUrl:
+    Description: Base URL for Postman / curl
+    Value: !Sub https://${ExpenseApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}
+  ApiKeyId:
+    Description: Run `aws apigateway get-api-key --api-key <id> --include-value` to read the key value
+    Value: !Ref ExpenseApiKey
+  BucketName:
+    Value: !Sub expense-receipts-${AWS::AccountId}
+  TableName:
+    Value: !Ref ExpensesTable
