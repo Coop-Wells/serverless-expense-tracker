@@ -94,5 +94,4 @@ PATH="$PWD/tests/fakebin:$PATH" API_URL=http://127.0.0.1:5056/prod API_KEY=local
 - AWS CloudFormation User Guide — https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/
 - Boto3 documentation — https://boto3.amazonaws.com/v1/documentation/api/latest/index.html
 - moto (local AWS mocking for tests) — https://docs.getmoto.org/
-- AI tool: Claude (Anthropic) helped write the code, CloudFormation template, scripts, tests and
-  presentation. All design decisions follow the approved proposal and were reviewed by the author.
+- AI tool: Claude (Anthropic) helped write code, CloudFormation template, scripts, and tests. All design decisions follow the approved proposal and were reviewed by the author.
